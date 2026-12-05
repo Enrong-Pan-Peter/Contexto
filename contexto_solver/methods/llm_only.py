@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..calibration_feedback import GradedProposal, feedback_block
 from ..llm_client import LLMClient
 from ..logger import Logger
 from ..self_report import resolve_self_report, self_report_block
@@ -23,6 +24,9 @@ class LLMOnlyConfig:
     run_label: str
     # RQ1 operator self-report instrumentation (logged-only; see self_report.py).
     self_report: bool = False
+    # Calibration feedback (see calibration_feedback.py): the guesser's own record
+    # of stated chances against returned ranks, appended to every guess prompt.
+    calibration_feedback: str = "off"
 
 
 class LLMOnlyMethod:
@@ -33,6 +37,7 @@ class LLMOnlyMethod:
         self.config = config
         self.invalid_guesses: set[str] = set()
         self.generation = 0
+        self.calibration_record: list[GradedProposal] = []
 
     def solve(self, max_generations: int | None = None) -> dict[str, Any]:
         generation_limit = max_generations or self.config.max_generations
@@ -50,7 +55,7 @@ class LLMOnlyMethod:
         solved = self.game.is_solved()
         while not solved and self.generation < generation_limit:
             self.generation += 1
-            word, self_report_record = self._next_clean_guess()
+            word, self_report_record, feedback_meta = self._next_clean_guess()
             if not word:
                 self.logger.log(
                     self.generation,
@@ -73,6 +78,9 @@ class LLMOnlyMethod:
             }
             if self_report_record is not None:
                 guess_details["self_report"] = self_report_record
+                self._record_graded_guess(word, rank, self_report_record)
+            if feedback_meta:
+                guess_details["calibration_feedback"] = feedback_meta
             self.logger.log(self.generation, "GUESS", guess_details)
             solved = self.game.is_solved()
             if solved:
@@ -101,11 +109,29 @@ class LLMOnlyMethod:
             "trace_path": str(trace_path),
         }
 
-    def _next_clean_guess(self) -> tuple[str, dict[str, Any] | None]:
+    def _calibration_feedback_block(self) -> tuple[str, dict[str, Any]]:
+        mode = self.config.calibration_feedback or "off"
+        if mode == "off" or not self.config.self_report:
+            return "", {}
+        return feedback_block(self.calibration_record, mode)
+
+    def _record_graded_guess(self, word: str, rank: int, report: dict[str, Any]) -> None:
+        if (self.config.calibration_feedback or "off") == "off":
+            return
+        stated = report.get("predicted_closeness")
+        if stated is None:
+            return
+        rationale = report.get("rationale") if isinstance(report.get("rationale"), dict) else {}
+        self.calibration_record.append(
+            GradedProposal(word, int(rank), float(stated), report.get("predicted_bucket"), rationale.get("reason") or "")
+        )
+
+    def _next_clean_guess(self) -> tuple[str, dict[str, Any] | None, dict[str, Any]]:
         known_words = set(self.invalid_guesses)
         known_words.update(self._valid_history())
         known_word_families = _word_families(known_words)
-        block = self_report_block(self.config.self_report)
+        feedback_text, feedback_meta = self._calibration_feedback_block()
+        block = feedback_text + self_report_block(self.config.self_report)
         for _ in range(3):
             if self.config.self_report:
                 raw_word, response, raw, rendered_prompt = self.llm_client.next_guess(
@@ -136,8 +162,8 @@ class LLMOnlyMethod:
                     proposed_word=word,
                     rendered_prompt=rendered_prompt,
                 )
-            return word, record
-        return "", None
+            return word, record, feedback_meta
+        return "", None, feedback_meta
 
     def _self_report_context(self) -> str:
         known = set(self.invalid_guesses) | set(self._valid_history())

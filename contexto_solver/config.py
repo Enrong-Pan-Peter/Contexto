@@ -174,6 +174,14 @@ SELF_ADAPTIVE_SIGMA_MODE = _env_value("SELF_ADAPTIVE_SIGMA_MODE", "adaptive")
 # survivors but picks them uniformly at random with the run's RNG.
 SELF_ADAPTIVE_SELECTION_MODE = _env_value("SELF_ADAPTIVE_SELECTION_MODE", "tophalf")
 
+# Calibration feedback for ea_llm_self_adaptive and llm_only (default off). When
+# set, every self-reporting prompt also carries the operator's own record of
+# stated chances against returned ranks so far in the run, in the chosen form:
+# ``summary``, ``events``, ``reversed`` (control), ``reasons``,
+# ``reasons_outcomes``. See contexto_solver/calibration_feedback.py. Off renders
+# every prompt byte-identical to before.
+CALIBRATION_FEEDBACK = _env_value("CALIBRATION_FEEDBACK", "off")
+
 # Persistent read-through cache for real-game rank lookups (``ContextoAPI.guess``).
 RANK_CACHE_DIR = _env_value("RANK_CACHE_DIR", "data/rank_cache")
 RANK_CACHE_ENABLED = _env_bool("RANK_CACHE_ENABLED", True)

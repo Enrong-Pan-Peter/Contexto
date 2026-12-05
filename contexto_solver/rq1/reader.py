@@ -134,6 +134,13 @@ class Individual:
     proposed_all_invalid: bool = False
     best_proposed_reproposed: bool = False
     best_new_word_rank: int | None = None
+    # Position of the source event in the trace (time order within the run), the
+    # child's hypothesis id when the event carries one, and the reason text of the
+    # report. Used to rebuild what the run knew before a given call (the
+    # calibration-feedback record). Defaults keep older callers unchanged.
+    event_index: int | None = None
+    child_id: str | None = None
+    reason: str = ""
 
 
 def load_trace(path: str | Path) -> list[dict[str, Any]]:
@@ -415,10 +422,14 @@ def _make_individual(
     target_source: str | None,
     trace_file: str,
     proposed: dict[str, Any] | None = None,
+    event_index: int | None = None,
+    child_id: str | None = None,
 ) -> Individual:
     report = read_self_report({"self_report": self_report})
     injected = report.get("injected_rationale_hash")
     proposed = proposed or {}
+    rationale = report.get("rationale")
+    reason = rationale.get("reason") if isinstance(rationale, dict) and isinstance(rationale.get("reason"), str) else ""
     return Individual(
         trace_file=trace_file,
         game=config.game,
@@ -455,6 +466,9 @@ def _make_individual(
         proposed_all_invalid=bool(proposed.get("proposed_all_invalid", False)),
         best_proposed_reproposed=bool(proposed.get("best_proposed_reproposed", False)),
         best_new_word_rank=proposed.get("best_new_word_rank"),
+        event_index=event_index,
+        child_id=child_id,
+        reason=reason or "",
     )
 
 
@@ -509,6 +523,8 @@ def extract_individuals(
                     target_source=target_source,
                     trace_file=trace_file,
                     proposed=proposed,
+                    event_index=index,
+                    child_id=(str(details["child_id"]) if details.get("child_id") is not None else None),
                 )
             )
         elif name == "CROSSOVER":
@@ -544,6 +560,8 @@ def extract_individuals(
                         target_source=target_source,
                         trace_file=trace_file,
                         proposed=proposed,
+                        event_index=index,
+                        child_id=(str(child["hypothesis_id"]) if child.get("hypothesis_id") is not None else None),
                     )
                 )
         elif name == "GUESS" and isinstance(details.get("self_report"), dict):
@@ -579,6 +597,7 @@ def extract_individuals(
                     target_source=target_source,
                     trace_file=trace_file,
                     proposed=proposed,
+                    event_index=index,
                 )
             )
         elif name == "MUTATE" and isinstance(details.get("self_report"), dict) and not seen_op_sampled:
@@ -613,6 +632,7 @@ def extract_individuals(
                     target_source=target_source,
                     trace_file=trace_file,
                     proposed=proposed,
+                    event_index=index,
                 )
             )
 

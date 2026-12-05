@@ -91,6 +91,7 @@ class EALLMSelfAdaptiveMethod(BaseEALLMMethod):
             prompt_template = OPERATOR_PROMPTS[operator]
             parent_sigma = parent.sigma.copy()
             inheritance_block, inheritance_meta = self._rationale_inheritance_for_parent(parent)
+            feedback_block, feedback_meta = self._calibration_feedback_block()
             prompt = self.llm_client.build_operator_mutation_prompt(
                 prompt_template,
                 parent,
@@ -100,6 +101,7 @@ class EALLMSelfAdaptiveMethod(BaseEALLMMethod):
                 active_categories=[hypothesis.category_name for hypothesis in self._active_hypotheses()],
                 rationale_inheritance_block=inheritance_block,
                 self_report_block=self._self_report_block(),
+                calibration_feedback_block=feedback_block,
             )
             assert_prompt_has_no_sigma_leak(prompt, parent_sigma, operator)
             category, raw = self._complete_proposal(prompt)
@@ -138,14 +140,18 @@ class EALLMSelfAdaptiveMethod(BaseEALLMMethod):
             }
             if self.config.self_report:
                 operator_details["self_report"] = child.self_report_dict()
+            if feedback_meta:
+                operator_details["calibration_feedback"] = feedback_meta
             self.logger.log(self.generation, "OPERATOR_SAMPLED", operator_details)
 
-            for word in _words_from_category(category):
+            proposed_words = _words_from_category(category)
+            for word in proposed_words:
                 if word in self.invalid_guesses:
                     continue
                 self._guess_and_update(word, child)
                 if self.game.is_solved():
                     break
+            self._record_graded_proposal(child, proposed_words)
             if self.game.is_solved():
                 break
 
@@ -167,6 +173,7 @@ class EALLMSelfAdaptiveMethod(BaseEALLMMethod):
             return
 
         parent_a, parent_b = active[0], active[1]
+        feedback_meta = self._calibration_feedback_block()[1]
         category, raw, rendered_prompt = self._crossover_request(parent_a, parent_b)
         blended_sigma = 0.5 * (parent_a.sigma + parent_b.sigma)
         child_sigma = self._mode_sigma(blended_sigma)
@@ -182,29 +189,31 @@ class EALLMSelfAdaptiveMethod(BaseEALLMMethod):
             self._attach_self_report(
                 child, category, raw, rendered_prompt, proposed[0] if proposed else None
             )
-        for word in _words_from_category(category):
+        proposed_words = _words_from_category(category)
+        for word in proposed_words:
             if word in self.invalid_guesses:
                 continue
             self._guess_and_update(word, child)
             if self.game.is_solved():
                 break
+        if isinstance(category, dict):
+            self._record_graded_proposal(child, proposed_words)
 
-        self.logger.log(
-            self.generation,
-            "CROSSOVER",
-            {
-                "parents": [parent_a.category_name, parent_b.category_name],
-                "parent_ids": [parent_a.hypothesis_id, parent_b.hypothesis_id],
-                "parent_ranks": [parent_a.best_rank, parent_b.best_rank],
-                "parent_a_sigma": [float(value) for value in parent_a.sigma],
-                "parent_b_sigma": [float(value) for value in parent_b.sigma],
-                "child_sigma_pre_perturbation": [float(value) for value in blended_sigma],
-                "child": child.to_dict(),
-                "best_word": self.best_word,
-                "best_rank": self.best_rank,
-                "total_guesses": self.game.total_guesses(),
-            },
-        )
+        crossover_details: dict[str, Any] = {
+            "parents": [parent_a.category_name, parent_b.category_name],
+            "parent_ids": [parent_a.hypothesis_id, parent_b.hypothesis_id],
+            "parent_ranks": [parent_a.best_rank, parent_b.best_rank],
+            "parent_a_sigma": [float(value) for value in parent_a.sigma],
+            "parent_b_sigma": [float(value) for value in parent_b.sigma],
+            "child_sigma_pre_perturbation": [float(value) for value in blended_sigma],
+            "child": child.to_dict(),
+            "best_word": self.best_word,
+            "best_rank": self.best_rank,
+            "total_guesses": self.game.total_guesses(),
+        }
+        if feedback_meta:
+            crossover_details["calibration_feedback"] = feedback_meta
+        self.logger.log(self.generation, "CROSSOVER", crossover_details)
 
     def _local_search(self) -> None:
         if not self.config.disable_local_search:

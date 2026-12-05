@@ -14,7 +14,17 @@ parent-rationale inheritance block swapped across four arms:
   ``--arms genuine_resample``): the stored prompt again, byte-identical to
   ``genuine``, as one more fresh call. Two genuine samples of the same prompt
   show how much the proposal and its rank move from sampling alone (temperature
-  0.8, unseeded), which is the reference every replacement is read against.
+  0.8, unseeded), which is the reference every replacement is read against;
+- calibration-feedback conditions (``record_summary``, ``record_events``,
+  ``record_reversed``, ``reasons``, ``reasons_outcomes``): the stored prompt
+  with the operator's own record of earlier stated chances against returned
+  ranks inserted between the parent rationale and the self-report request,
+  exactly where the live ``CALIBRATION_FEEDBACK`` flag puts it. The record is
+  rebuilt from the trace using only the graded proposals that came before the
+  stored call, scored by the paper's rule (best proposed word; every word
+  invalid counts as a miss). See ``contexto_solver/calibration_feedback.py``.
+  An event with no graded proposal before it has no record and is skipped
+  under these conditions (its prompt would equal the genuine one).
 
 Each arm is one fresh LLM call with run-matched decoding (the same
 ``LLMClient`` code path as the original runs: temperature 0.8, json_object,
@@ -51,9 +61,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import numpy as np
 
 from contexto_solver import config as app_config
+from contexto_solver.calibration_feedback import GradedProposal, feedback_block
 from contexto_solver.methods.ea_core import _words_from_category
 from contexto_solver.operators import Operator, assert_prompt_has_no_sigma_leak
-from contexto_solver.rq1.reader import load_trace, run_config
+from contexto_solver.rq1.reader import Individual, extract_individuals, load_trace, run_config
 from contexto_solver.self_report import (
     SELF_REPORT_BLOCK,
     empty_self_report,
@@ -64,7 +75,15 @@ from scripts.rq2_templates import filler_reason, wrong_content_reason
 
 ARMS = ("genuine", "wrong", "filler", "absent")          # the submitted study's four conditions
 RESAMPLE_ARM = "genuine_resample"                            # camera-ready: a second genuine sample
-ALL_ARMS = ARMS + (RESAMPLE_ARM,)
+# Calibration-feedback conditions -> the block form in calibration_feedback.py.
+FEEDBACK_ARMS = {
+    "record_summary": "summary",
+    "record_events": "events",
+    "record_reversed": "reversed",
+    "reasons": "reasons",
+    "reasons_outcomes": "reasons_outcomes",
+}
+ALL_ARMS = ARMS + (RESAMPLE_ARM,) + tuple(FEEDBACK_ARMS)
 BLOCK_PREFIX = "\nThe parent hypothesis's prior rationale"
 BASIS_MARKER = "basis_words="
 REASON_SEPARATOR = ", reason="
@@ -91,6 +110,32 @@ class ReplayEvent:
     block_head: str  # prefix + basis_words JSON, byte-identical for the wrong arm
     genuine_reason: str
     basis_words: list[str] = field(default_factory=list)
+    # Position of the stored call in the trace and what the run had graded before it.
+    event_index: int = -1
+    record: list[GradedProposal] = field(default_factory=list)
+
+
+def record_before(individuals: list[Individual], event_index: int) -> list[GradedProposal]:
+    """The run's graded proposals before ``event_index``, scored like the paper.
+
+    Only proposals with a parsed stated chance and an outcome count: the best
+    proposed word's rank, or "no valid word" when every proposed word was
+    invalid. Order is the run's own (trace order).
+    """
+    record: list[GradedProposal] = []
+    for individual in individuals:
+        if individual.event_index is None or individual.event_index >= event_index:
+            continue
+        if individual.predicted_closeness is None:
+            continue
+        if individual.best_proposed_rank is not None:
+            record.append(GradedProposal(individual.best_proposed_word, int(individual.best_proposed_rank),
+                                         float(individual.predicted_closeness), individual.predicted_bucket,
+                                         individual.reason))
+        elif individual.proposed_all_invalid:
+            record.append(GradedProposal(None, None, float(individual.predicted_closeness),
+                                         individual.predicted_bucket, individual.reason))
+    return record
 
 
 # --- extraction ---------------------------------------------------------------
@@ -139,8 +184,9 @@ def extract_events(events: list[dict[str, Any]], trace_file: str) -> tuple[list[
     def skip(reason: str) -> None:
         skips[reason] = skips.get(reason, 0) + 1
 
+    individuals = extract_individuals(events, trace_file=trace_file)
     extracted: list[ReplayEvent] = []
-    for event in events:
+    for index, event in enumerate(events):
         if event.get("event") != "OPERATOR_SAMPLED":
             continue
         details = event.get("details", {}) or {}
@@ -190,6 +236,8 @@ def extract_events(events: list[dict[str, Any]], trace_file: str) -> tuple[list[
                 block_head=head,
                 genuine_reason=reason,
                 basis_words=basis_words,
+                event_index=index,
+                record=record_before(individuals, index),
             )
         )
     return extracted, skips
@@ -230,8 +278,12 @@ def sample_stratified(events: list[ReplayEvent], n: int, rng: random.Random) -> 
 # --- arm construction ----------------------------------------------------------
 
 
-def build_arm_prompts(event: ReplayEvent, seed: int) -> dict[str, str]:
-    """The four arm prompts for one event, identical except the inheritance block."""
+def build_arm_prompts(event: ReplayEvent, seed: int) -> dict[str, str | None]:
+    """The arm prompts for one event, identical except the swapped or added block.
+
+    A calibration-feedback arm maps to ``None`` when the event has no record
+    (nothing graded before it), so the caller skips the call.
+    """
     event_rng = random.Random(f"{seed}:{event.trace_file}:{event.child_id}")
     wrong_block = (
         event.block_head
@@ -251,13 +303,17 @@ def build_arm_prompts(event: ReplayEvent, seed: int) -> dict[str, str]:
     }
     prompts[RESAMPLE_ARM] = prompts["genuine"]
     assert prompts["genuine"] == event.stored_prompt, "genuine arm must be byte-identical to the stored prompt"
+    for arm, mode in FEEDBACK_ARMS.items():
+        block, _meta = feedback_block(event.record, mode)
+        prompts[arm] = (event.base_prompt + event.genuine_block + block + SELF_REPORT_BLOCK) if block else None
 
     # Same admissibility guard the solver ran on the genuine prompt at run time.
     if event.sampled_op and event.sigma_snapshot:
         operator = Operator(event.sampled_op)
         sigma = np.asarray(event.sigma_snapshot, dtype=np.float64)
         for prompt in prompts.values():
-            assert_prompt_has_no_sigma_leak(prompt, sigma, operator)
+            if prompt is not None:
+                assert_prompt_has_no_sigma_leak(prompt, sigma, operator)
     return prompts
 
 
@@ -377,6 +433,13 @@ CSV_COLUMNS = [
     "proposed_words",
     "proposed_word_invalid",
     "realized_rank",
+    "best_proposed_word",
+    "best_proposed_rank",
+    "proposed_all_invalid",
+    "record_n",
+    "record_mean_stated_pct",
+    "record_hit_pct",
+    "llm_model",
     "predicted_closeness",
     "predicted_closeness_clamped",
     "predicted_bucket",
@@ -386,11 +449,21 @@ CSV_COLUMNS = [
 ]
 
 
-def _arm_record(event: ReplayEvent, arm: str, prompt: str, call: dict[str, Any], realized: tuple[int | None, bool]) -> dict[str, Any]:
+def _arm_record(
+    event: ReplayEvent,
+    arm: str,
+    prompt: str,
+    call: dict[str, Any],
+    realized: tuple[int | None, bool],
+    all_ranks: dict[str, int | None] | None = None,
+) -> dict[str, Any]:
     rationale = call.get("rationale") or {}
     basis_words = rationale.get("basis_words") or []
     reason = rationale.get("reason") or ""
     realized_rank, invalid = realized
+    graded = {word: rank for word, rank in (all_ranks or {}).items() if rank is not None}
+    best_word = min(graded, key=graded.__getitem__) if graded else None
+    record_summary = feedback_block(event.record, "summary")[1]
     return {
         "trace_file": event.trace_file,
         "game_number": event.game_number,
@@ -408,6 +481,17 @@ def _arm_record(event: ReplayEvent, arm: str, prompt: str, call: dict[str, Any],
         "proposed_words": list(call.get("proposed_words") or []),
         "proposed_word_invalid": invalid,
         "realized_rank": realized_rank,
+        # Every proposed word graded (when --grade-all-proposed): the paper's report rule.
+        "proposed_word_ranks": all_ranks,
+        "best_proposed_word": best_word,
+        "best_proposed_rank": graded[best_word] if best_word else None,
+        "proposed_all_invalid": bool(all_ranks) and not graded,
+        # What the run had graded before this call (the feedback record), on every arm.
+        "record_n": record_summary["n_graded"],
+        "record_mean_stated_pct": record_summary["mean_stated_pct"],
+        "record_hit_pct": record_summary["hit_pct"],
+        "event_index": event.event_index,
+        "llm_model": event.llm_model,
         "predicted_closeness": call.get("predicted_closeness"),
         "predicted_closeness_clamped": bool(call.get("predicted_closeness_clamped")),
         "predicted_bucket": call.get("predicted_bucket"),
@@ -430,17 +514,26 @@ def run_replay(
     client_factory: Callable[[str | None, str | None], Any],
     grader: Any,
     arms: tuple[str, ...] = ARMS,
+    grade_all_proposed: bool = False,
+    existing_records: list[dict[str, Any]] | None = None,
+    checkpoint: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Replay sampled events from each trace; returns {metadata, records}.
 
     ``arms`` selects the conditions to call; the event sample depends only on
     ``seed`` and ``events_per_trace``, so a later run with other arms (the
     second genuine sample) lands on the same stored calls.
+    ``grade_all_proposed`` grades every proposed word (not only the first) so
+    the records carry the paper's best-proposed-word outcome.
+    ``existing_records`` (from ``--resume``) are kept and their (event, arm)
+    pairs are not called again; ``checkpoint`` is called with the partial
+    result after every trace so a job cut by a time limit can resume.
     """
     unknown = [arm for arm in arms if arm not in ALL_ARMS]
     if unknown:
         raise ValueError(f"unknown arm(s): {unknown}; choose from {ALL_ARMS}")
-    records: list[dict[str, Any]] = []
+    records: list[dict[str, Any]] = list(existing_records or [])
+    done = {(record["trace_file"], record["child_id"], record["arm"]) for record in records}
     per_trace_meta: list[dict[str, Any]] = []
     clients: dict[tuple[str | None, str | None], Any] = {}
 
@@ -454,19 +547,20 @@ def run_replay(
 
         rng = random.Random(f"{seed}:{trace_file}")
         sampled = sample_stratified(eligible, events_per_trace, rng)
-        per_trace_meta.append(
-            {
-                "trace_file": trace_file,
-                "game_number": trace_config.game_number,
-                "llm_model": trace_config.raw.get("llm_model"),
-                "llm_provider": trace_config.raw.get("llm_provider"),
-                "provenance_hash": trace_config.provenance_hash,
-                "eligible_events": len(eligible),
-                "sampled_events": len(sampled),
-                "shortfall": max(0, events_per_trace - len(eligible)),
-                "skipped": skips,
-            }
-        )
+        trace_meta = {
+            "trace_file": trace_file,
+            "game_number": trace_config.game_number,
+            "llm_model": trace_config.raw.get("llm_model"),
+            "llm_provider": trace_config.raw.get("llm_provider"),
+            "provenance_hash": trace_config.provenance_hash,
+            "eligible_events": len(eligible),
+            "sampled_events": len(sampled),
+            "shortfall": max(0, events_per_trace - len(eligible)),
+            "skipped": skips,
+            "skipped_no_record": 0,
+            "resumed": 0,
+        }
+        per_trace_meta.append(trace_meta)
 
         for event in sampled:
             client_key = (event.llm_provider, event.llm_model)
@@ -476,16 +570,39 @@ def run_replay(
                 clients[client_key] = client
             prompts = build_arm_prompts(event, seed)
             for arm in arms:
-                call = replay_call(client, prompts[arm])
+                if (trace_file, event.child_id, arm) in done:
+                    trace_meta["resumed"] += 1
+                    continue
+                prompt = prompts[arm]
+                if prompt is None:
+                    trace_meta["skipped_no_record"] += 1
+                    continue
+                call = replay_call(client, prompt)
+                words = list(call.get("proposed_words") or [])
                 word = call.get("proposed_word")
                 realized = grader.grade(event.game_number, word) if word else (None, False)
-                records.append(_arm_record(event, arm, prompts[arm], call, realized))
+                all_ranks: dict[str, int | None] | None = None
+                if grade_all_proposed and words:
+                    all_ranks = {}
+                    for proposed in dict.fromkeys(words):
+                        if proposed == word:
+                            all_ranks[proposed] = realized[0]
+                        else:
+                            all_ranks[proposed] = grader.grade(event.game_number, proposed)[0]
+                records.append(_arm_record(event, arm, prompt, call, realized, all_ranks))
+        if checkpoint is not None:
+            checkpoint(_assemble(records, per_trace_meta, seed, events_per_trace, arms, grade_all_proposed))
 
+    return _assemble(records, per_trace_meta, seed, events_per_trace, arms, grade_all_proposed)
+
+
+def _assemble(records, per_trace_meta, seed, events_per_trace, arms, grade_all_proposed) -> dict[str, Any]:
     metadata = {
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "seed": seed,
         "events_per_trace": events_per_trace,
         "arms": list(arms),
+        "grade_all_proposed": grade_all_proposed,
         "traces": per_trace_meta,
         "total_events": sum(m["sampled_events"] for m in per_trace_meta),
         "total_records": len(records),
@@ -537,7 +654,12 @@ def main() -> None:
     parser.add_argument("--output", default=None, help="Output directory (default traces/rq2_replay_<timestamp>).")
     parser.add_argument("--dry-run", action="store_true", help="Deterministic mocks; no network.")
     parser.add_argument("--arms", default=",".join(ARMS),
-                        help=f"Comma-separated conditions to call (default the study's four; '{RESAMPLE_ARM}' for the second genuine sample).")
+                        help=f"Comma-separated conditions to call (default the study's four; '{RESAMPLE_ARM}' for the "
+                             f"second genuine sample; {', '.join(FEEDBACK_ARMS)} for calibration feedback).")
+    parser.add_argument("--grade-all-proposed", action="store_true",
+                        help="Grade every proposed word, not only the first (adds best_proposed_rank to each record).")
+    parser.add_argument("--resume", action="store_true",
+                        help="Keep the records already in --output and call only the (event, condition) pairs missing.")
     args = parser.parse_args()
     arms = tuple(arm.strip() for arm in args.arms.split(",") if arm.strip())
 
@@ -545,25 +667,28 @@ def main() -> None:
     if not paths:
         raise SystemExit("No trace files matched the given path(s).")
     output_dir = args.output or f"{app_config.TRACE_DIR}/rq2_replay_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    existing: list[dict[str, Any]] = []
+    if args.resume:
+        previous = Path(output_dir) / "rq2_replay_records.json"
+        if previous.exists():
+            existing = json.loads(previous.read_text(encoding="utf-8")).get("records", [])
+            print(f"Resuming: {len(existing)} records already in {previous}")
 
+    def checkpoint(partial: dict[str, Any]) -> None:
+        write_outputs(partial, output_dir)
+
+    common = dict(
+        events_per_trace=args.events_per_trace,
+        seed=args.seed,
+        arms=arms,
+        grade_all_proposed=args.grade_all_proposed,
+        existing_records=existing,
+        checkpoint=checkpoint,
+    )
     if args.dry_run:
-        result = run_replay(
-            paths,
-            events_per_trace=args.events_per_trace,
-            seed=args.seed,
-            client_factory=lambda provider, model: MockLLMClient(),
-            grader=MockGrader(),
-            arms=arms,
-        )
+        result = run_replay(paths, client_factory=lambda provider, model: MockLLMClient(), grader=MockGrader(), **common)
     else:
-        result = run_replay(
-            paths,
-            events_per_trace=args.events_per_trace,
-            seed=args.seed,
-            client_factory=_real_client_factory,
-            grader=RankCacheGrader(),
-            arms=arms,
-        )
+        result = run_replay(paths, client_factory=_real_client_factory, grader=RankCacheGrader(), **common)
 
     json_path, csv_path = write_outputs(result, output_dir)
     metadata = result["metadata"]
@@ -572,7 +697,8 @@ def main() -> None:
         print(
             f"  - {trace_meta['trace_file']}: eligible={trace_meta['eligible_events']} "
             f"sampled={trace_meta['sampled_events']} shortfall={trace_meta['shortfall']} "
-            f"skipped={trace_meta['skipped'] or '{}'}"
+            f"skipped={trace_meta['skipped'] or '{}'} no_record={trace_meta.get('skipped_no_record', 0)} "
+            f"resumed={trace_meta.get('resumed', 0)}"
         )
     print(f"Wrote {json_path}")
     print(f"Wrote {csv_path}")

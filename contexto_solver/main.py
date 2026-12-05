@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from typing import Any
 
 from . import config
 from .embeddings import EmbeddingModel
@@ -18,6 +19,8 @@ from .methods.ea_llm_pivot import EALLMPivotConfig, EALLMPivotMethod
 from .methods.ea_llm_self_adaptive import EALLMSelfAdaptiveConfig, EALLMSelfAdaptiveMethod
 from .methods.embedding import EmbeddingConfig, EmbeddingMethod
 from .methods.llm_only import LLMOnlyConfig, LLMOnlyMethod
+from .calibration_feedback import MODES as CALIBRATION_FEEDBACK_MODES
+from .calibration_feedback import template_hash as calibration_feedback_template_hash
 from .self_report import instrumentation_provenance_hash
 
 
@@ -75,6 +78,7 @@ def main() -> None:
             "trace_schema_version": config.TRACE_SCHEMA_VERSION,
             "instrumentation_provenance_hash": instrumentation_provenance_hash(),
             "self_report": config.SELF_REPORT if args.method in _SELF_REPORT_METHODS else None,
+            "calibration_feedback": _calibration_feedback_setting(args.method),
             "rationale_inheritance": (
                 config.RATIONALE_INHERITANCE if args.method in _SELF_REPORT_METHODS else None
             ),
@@ -228,6 +232,7 @@ def _build_llm_method(method: str, game, llm_client: LLMClient, logger: Logger, 
                 trace_dir=config.TRACE_DIR,
                 run_label=run_label,
                 self_report=config.SELF_REPORT,
+                calibration_feedback=config.CALIBRATION_FEEDBACK,
             ),
         )
 
@@ -244,6 +249,7 @@ def _build_llm_method(method: str, game, llm_client: LLMClient, logger: Logger, 
         "local_search_rank_threshold": config.LOCAL_SEARCH_RANK_THRESHOLD,
         "self_report": config.SELF_REPORT,
         "rationale_inheritance": config.RATIONALE_INHERITANCE,
+        "calibration_feedback": config.CALIBRATION_FEEDBACK,
     }
     if method == "ea_llm":
         return EALLMMethod(game, llm_client, logger, EALLMConfig(**ea_kwargs))
@@ -350,6 +356,20 @@ _SELF_REPORT_METHODS = {
     "ea_llm_self_adaptive",
     "ea_llm_map_elites",
 }
+# Calibration feedback is wired into the two methods the paper reports.
+_CALIBRATION_FEEDBACK_METHODS = {"llm_only", "ea_llm_self_adaptive"}
+
+
+def _calibration_feedback_setting(method: str) -> dict[str, Any] | None:
+    """RUN_CONFIG entry: the feedback mode and the block wording id, or None."""
+    if method not in _CALIBRATION_FEEDBACK_METHODS:
+        return None
+    mode = config.CALIBRATION_FEEDBACK
+    if mode not in CALIBRATION_FEEDBACK_MODES:
+        raise SystemExit(
+            f"CALIBRATION_FEEDBACK={mode!r} is not one of {CALIBRATION_FEEDBACK_MODES}."
+        )
+    return {"mode": mode, "template_hash": calibration_feedback_template_hash() if mode != "off" else None}
 
 
 if __name__ == "__main__":

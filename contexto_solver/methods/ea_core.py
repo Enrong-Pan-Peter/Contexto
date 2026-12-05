@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ..calibration_feedback import GradedProposal, feedback_block, proposal_from_outcome
 from ..hypothesis import Hypothesis
 from ..llm_client import LLMClient
 from ..logger import Logger
@@ -42,6 +43,10 @@ class EALLMConfig:
     # RQ1 parent-rationale inheritance (logged-only). When on, s/m/ml/l mutations
     # and ea_llm specialize append the parent's prior rationale to the prompt.
     rationale_inheritance: bool = False
+    # Calibration feedback (see calibration_feedback.py): the operator's own record
+    # of stated chances against returned ranks, appended to every self-reporting
+    # prompt of ea_llm_self_adaptive. "off" renders prompts byte-identical.
+    calibration_feedback: str = "off"
 
 
 class BaseEALLMMethod:
@@ -53,6 +58,9 @@ class BaseEALLMMethod:
         self.hypotheses: list[Hypothesis] = []
         self.invalid_guesses: set[str] = set()
         self.generation = 0
+        # Calibration feedback: every graded proposal of this run with a parsed
+        # stated chance, in the order the run graded them.
+        self.calibration_record: list[GradedProposal] = []
 
     # --- RQ1 self-report instrumentation (logged-only; shared by every EA mode) ---
 
@@ -69,6 +77,38 @@ class BaseEALLMMethod:
     def _self_report_context(self) -> str:
         """Words the operator saw (guessed + invalid), for the follow-up prompt."""
         return json.dumps(sorted(self._known_words()))
+
+    # --- calibration feedback (shared by the operator modes) ---
+
+    def _calibration_feedback_block(self) -> tuple[str, dict[str, Any]]:
+        """The record block for the configured mode, or ("", meta) when off or empty."""
+        mode = getattr(self.config, "calibration_feedback", "off") or "off"
+        if mode == "off" or not self.config.self_report:
+            return "", {}
+        return feedback_block(self.calibration_record, mode)
+
+    def _record_graded_proposal(self, child: Hypothesis, proposed_words: list[str]) -> GradedProposal | None:
+        """Add the child's graded outcome to the run's record (after its words were guessed).
+
+        Scored like the paper's self-report rule: the best of the proposed words
+        that were graded (a re-proposed word keeps the rank the run returned),
+        or "no valid word" when every proposed word was invalid. A child whose
+        report did not parse a stated chance is not recorded.
+        """
+        if (getattr(self.config, "calibration_feedback", "off") or "off") == "off":
+            return None
+        rationale = child.rationale if isinstance(child.rationale, dict) else {}
+        entry = proposal_from_outcome(
+            words=proposed_words,
+            ranks=dict(child.words_tried),
+            invalid=self.invalid_guesses,
+            stated_chance=child.predicted_closeness,
+            stated_bucket=child.predicted_bucket,
+            reason=rationale.get("reason") if rationale else None,
+        )
+        if entry is not None:
+            self.calibration_record.append(entry)
+        return entry
 
     def _attach_self_report(
         self,
@@ -116,7 +156,7 @@ class BaseEALLMMethod:
         off this is exactly one ``crossover`` call (no prompt build, no raw),
         keeping behavior byte-identical.
         """
-        block = self._self_report_block()
+        block = self._calibration_feedback_block()[0] + self._self_report_block()
         if self.config.self_report:
             rendered_prompt = self.llm_client.build_crossover_prompt(
                 parent_a.category_name,

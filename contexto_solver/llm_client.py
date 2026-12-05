@@ -417,6 +417,7 @@ class LLMClient:
         ranked_context: str = "",
         rationale_inheritance_block: str = "",
         self_report_block: str = "",
+        calibration_feedback_block: str = "",
     ) -> str:
         best_word, best_rank = self._global_best(hypothesis.words_tried)
         prompt_values = {
@@ -437,8 +438,16 @@ class LLMClient:
         # byte-identically to the pre-instrumentation prompt when the flag is off
         # (self_report_block == ""). Appending, rather than adding a template
         # slot, avoids touching the shared JSON-schema tail used by the
-        # out-of-scope pivot prompts.
-        return prompt_template.format(**prompt_values) + rationale_inheritance_block + self_report_block
+        # out-of-scope pivot prompts. The calibration-feedback block (the
+        # operator's own record of stated chances against returned ranks) sits
+        # between the parent rationale and the self-report request; it is ""
+        # unless CALIBRATION_FEEDBACK is set.
+        return (
+            prompt_template.format(**prompt_values)
+            + rationale_inheritance_block
+            + calibration_feedback_block
+            + self_report_block
+        )
 
     def complete_json_prompt(self, prompt: str) -> Any:
         return self._json_request_with_retry(prompt)
