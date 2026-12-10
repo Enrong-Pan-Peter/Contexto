@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -245,7 +246,7 @@ def _write_outputs(
         "aggregate": _aggregate(rows),
         "runs": rows,
     }
-    output_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    _write_json_atomically(output_path, summary)
     _write_csv(output_path.with_suffix(".csv"), rows)
 
 
@@ -290,7 +291,7 @@ def _write_api_outputs(
         "aggregate": _aggregate(rows),
         "runs": rows,
     }
-    output_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    _write_json_atomically(output_path, summary)
     _write_csv(output_path.with_suffix(".csv"), rows)
 
 
@@ -722,14 +723,72 @@ def _load_game_numbers(args: argparse.Namespace) -> list[int]:
     return list(dict.fromkeys(numbers))
 
 
-def _load_existing_rows(output_path: Path) -> list[dict[str, Any]]:
-    if not output_path.exists():
-        return []
-    data = json.loads(output_path.read_text(encoding="utf-8"))
-    rows = data.get("runs", [])
-    if not isinstance(rows, list):
-        raise ValueError(f"Cannot resume from {output_path}: runs is not a list.")
+def _write_json_atomically(path: Path, payload: dict[str, Any]) -> None:
+    """Write the summary to a temporary file and move it into place.
+
+    A job killed at its time limit can land in the middle of a write; with a
+    plain write that leaves an empty summary and --resume then finds nothing.
+    """
+    temp_path = path.with_suffix(path.suffix + ".tmp")
+    temp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(temp_path, path)
+
+
+_CSV_INT_FIELDS = ("game_number", "run_index", "best_rank", "total_guesses", "generations", "archive_occupancy",
+                   "mapelites_ranked_context_k")
+_CSV_FLOAT_FIELDS = ("placement_cache_hit_rate", "final_archive_sigma_s", "final_archive_sigma_m",
+                     "final_archive_sigma_ml", "final_archive_sigma_l")
+
+
+def _rows_from_csv(csv_path: Path) -> list[dict[str, Any]]:
+    """Recover completed runs from the CSV sibling when the JSON summary is unusable."""
+    rows: list[dict[str, Any]] = []
+    with csv_path.open(newline="", encoding="utf-8") as handle:
+        for raw in csv.DictReader(handle):
+            row: dict[str, Any] = {}
+            for key, value in raw.items():
+                if value is None or value == "" or value == "None":
+                    row[key] = None
+                elif key in _CSV_INT_FIELDS:
+                    row[key] = int(float(value))
+                elif key in _CSV_FLOAT_FIELDS:
+                    row[key] = float(value)
+                elif key in ("solved", "self_report"):
+                    row[key] = value.strip().lower() == "true"
+                else:
+                    row[key] = value
+            rows.append(row)
     return rows
+
+
+def _load_existing_rows(output_path: Path) -> list[dict[str, Any]]:
+    """Rows already in the summary, for --resume.
+
+    An empty or cut-off JSON (a job killed mid-write) falls back to the CSV
+    sibling, which is written after the JSON and so holds the last complete
+    state. Rows that record an error are dropped so the run is tried again.
+    """
+    rows: list[dict[str, Any]] = []
+    source = None
+    if output_path.exists() and output_path.stat().st_size > 0:
+        try:
+            data = json.loads(output_path.read_text(encoding="utf-8"))
+            rows = data.get("runs", [])
+            if not isinstance(rows, list):
+                raise ValueError(f"Cannot resume from {output_path}: runs is not a list.")
+            source = output_path
+        except json.JSONDecodeError:
+            rows = []
+    if source is None:
+        csv_path = output_path.with_suffix(".csv")
+        if csv_path.exists():
+            rows = _rows_from_csv(csv_path)
+            source = csv_path
+            print(f"Resume: {output_path.name} is empty or unreadable; recovered {len(rows)} run(s) from {csv_path.name}")
+    kept = [row for row in rows if not row.get("error")]
+    if len(kept) != len(rows):
+        print(f"Resume: {len(rows) - len(kept)} run(s) with an error will be tried again")
+    return kept
 
 
 def _aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
