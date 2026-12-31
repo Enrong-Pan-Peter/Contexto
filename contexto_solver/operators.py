@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from enum import Enum
 import json
+import re
 import time
 
 import numpy as np
 
 from .llm_client import L_MUTATION_PROMPT, M_MUTATION_PROMPT, ML_MUTATION_PROMPT, S_MUTATION_PROMPT
+
+# A double-quoted token with no whitespace inside: a JSON list element or a quoted word.
+_QUOTED_TOKEN_RE = re.compile(r'"[^"\s]+"')
 
 
 class Operator(str, Enum):
@@ -93,7 +97,13 @@ def assert_prompt_has_no_sigma_leak(prompt: str, sigma: np.ndarray, operator: Op
         )
         raise AssertionError(f"Prompt for {operator.value} is missing distinguishing phrase {phrase!r}.")
 
-    lowered = prompt.lower()
+    # The forbidden substrings are checked in the prose of the prompt only. A
+    # quoted single token (a guessed word in the avoid list or in words_tried,
+    # or a word quoted in the calibration-feedback record) is blanked first,
+    # so a game in which the model guesses the word "probability" does not
+    # stop the run. The sigma numeric literals below are still checked in the
+    # whole prompt.
+    lowered = _QUOTED_TOKEN_RE.sub('""', prompt.lower())
     forbidden_substrings = ("sigma", "σ", "probability")
     for substring in forbidden_substrings:
         if substring in lowered:

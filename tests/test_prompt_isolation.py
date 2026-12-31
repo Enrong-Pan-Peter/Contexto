@@ -126,6 +126,33 @@ class PromptIsolationTests(unittest.TestCase):
                 )
                 assert_prompt_has_no_sigma_leak(prompt, parent.sigma, operator)
 
+    def test_guessed_word_probability_does_not_trip_the_guard(self) -> None:
+        """A game in which the model guesses the word "probability" (two
+        Ministral calibration-feedback runs did) must not stop: the word is a
+        quoted token in the avoid list, in words_tried and in the feedback
+        record, not prose about operator weights. Prose still trips the guard."""
+        client = LLMClient(provider="ollama", api_key="ollama", model="test-model")
+        parent = _population()[1]
+        parent.words_tried["probability"] = 2_500
+        guesses = set(GUESSED_RANKS) | {"probability", "sigma"}
+        record = 'Your record so far in this game: "probability" you stated 40%, rank 2500.'
+        for operator in OPERATORS:
+            prompt = client.build_operator_mutation_prompt(
+                OPERATOR_PROMPTS[operator],
+                parent,
+                all_guesses=guesses,
+                invalid_guesses={"gemstone"},
+                n=3,
+                active_categories=["gemstones", "animal tusks"],
+                self_report_block=SELF_REPORT_BLOCK,
+                calibration_feedback_block=record,
+            )
+            assert_prompt_has_no_sigma_leak(prompt, parent.sigma, operator)
+            with self.assertRaises(AssertionError):
+                assert_prompt_has_no_sigma_leak(prompt + " The probability of this operator is high.", parent.sigma, operator)
+            with self.assertRaises(AssertionError):
+                assert_prompt_has_no_sigma_leak(prompt + " sampled with sigma weights", parent.sigma, operator)
+
     def test_legacy_mode_prompts_are_isolated(self) -> None:
         """Phase 3: extend the isolation audit to every live mode's non-operator
         proposal prompts (llm_only next_guess, ea_llm propose_words/specialize/
